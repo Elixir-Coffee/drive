@@ -18,6 +18,23 @@ from drive.locks.distributed_lock import DistributedLock
 
 from . import get_home_folder, STATUS_ACTIVE
 
+
+def s3_client_config(signature_version: str | None) -> Config:
+    """The botocore config for Drive's S3 client.
+
+    boto3 1.36 began sending CRC checksums on every upload and checking them on every
+    download by default. Drive supports any S3-compatible endpoint (endpoint_url), and
+    older MinIO, Backblaze, Wasabi and Ceph setups reject or mangle those checksums, so
+    they are sent and checked only where the operation requires them, as before 1.36
+    (Elixir-Coffee/framework#127).
+    """
+    return Config(
+        signature_version=signature_version,
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    )
+
+
 S3_URL_PREFIX = "/api/method/drive.api.s3.fetch?path="
 
 
@@ -51,7 +68,7 @@ class FileManager:
                 aws_access_key_id=settings.aws_key,
                 aws_secret_access_key=settings.get_password("aws_secret"),
                 endpoint_url=(settings.endpoint_url or None),
-                config=Config(signature_version=settings.signature_version),
+                config=s3_client_config(settings.signature_version),
             )
 
     def _not_if_flat(func):
