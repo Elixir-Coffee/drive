@@ -100,7 +100,7 @@ def add_drive_user_role(user: User, method: str | None = None) -> None:
         return
 
     if not frappe.db.exists("Role", role_name):
-        frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(ignore_permissions=True)
+        frappe.get_doc({"doctype": "Role", "role_name": role_name, "desk_access": 0}).insert(ignore_permissions=True)
 
     user.append_roles(role_name)
 

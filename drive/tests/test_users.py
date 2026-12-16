@@ -21,6 +21,7 @@ User) are verified separately via the dev console — see issue PR-Foundry/frame
 
 import inspect
 import unittest
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -121,16 +122,24 @@ class TestDriveHookLeavesCallerUserCurrent(IntegrationTestCase):
             _delete_probe_user(user.name, user.email)
 
     def test_disabled_drive_user_role_is_not_granted(self):
-        # set_value, not Role.save: Role.validate on disable strips the role from every user.
-        frappe.db.set_value("Role", "Drive User", "disabled", 1)
+        # Patch the reader in-process: writing Role.disabled would change the shared site's
+        # state for every concurrent test (Role.validate on disable also strips the role
+        # from every user). User.remove_disabled_roles reads through frappe.get_all.
+        real_get_all = frappe.get_all
+
+        def get_all(doctype, *args, **kwargs):
+            if doctype == "Role" and kwargs.get("filters") == {"disabled": 1}:
+                return [frappe._dict(name="Drive User")]
+            return real_get_all(doctype, *args, **kwargs)
+
         user = _new_probe_user()
         try:
-            user.insert(ignore_permissions=True)
+            with patch.object(frappe, "get_all", get_all):
+                user.insert(ignore_permissions=True)
 
             self.assertNotIn("Drive User", frappe.get_roles(user.name))
             self.assertFalse(frappe.db.exists("Has Role", {"parent": user.name, "role": "Drive User"}))
         finally:
-            frappe.db.set_value("Role", "Drive User", "disabled", 0)
             _delete_probe_user(user.name, user.email)
 
     def test_role_profile_without_drive_user_is_respected(self):
@@ -156,3 +165,23 @@ class TestDriveHookLeavesCallerUserCurrent(IntegrationTestCase):
             _delete_probe_user(user.name, user.email)
             frappe.delete_doc("Role Profile", profile.name, force=True, ignore_permissions=True)
             frappe.db.commit()
+
+
+class TestMissingDriveUserRoleIsCreatedWithoutDeskAccess(IntegrationTestCase):
+    """PR-Foundry/framework#451: a Role created by the hook took Role's default
+    desk_access 1, and User.validate (set_system_user) made the new user a System User."""
+
+    def test_recreated_role_has_no_desk_access_and_user_stays_website_user(self):
+        frappe.db.savepoint("probe451_role")
+        user = _new_probe_user()
+        try:
+            frappe.delete_doc("Role", "Drive User", force=True, ignore_permissions=True)
+            self.assertFalse(frappe.db.exists("Role", "Drive User"))
+
+            user.insert(ignore_permissions=True)
+
+            self.assertEqual(int(frappe.db.get_value("Role", "Drive User", "desk_access")), 0)
+            self.assertEqual(frappe.db.get_value("User", user.name, "user_type"), "Website User")
+        finally:
+            frappe.db.rollback(save_point="probe451_role")
+            _delete_probe_user(user.name, user.email)
