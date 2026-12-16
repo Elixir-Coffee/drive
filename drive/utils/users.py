@@ -98,10 +98,14 @@ def assign_drive_role_and_create_settings(user: User, method: str) -> None:
 
     user_doc = frappe.get_doc("User", user_name)
     user_doc.append("roles", {"role": role_name})
+    # User.validate copies the ID into `email` and validates it as an address. That is only
+    # right when the ID is the email; for any other ID it would overwrite the real email.
+    if user_doc.name != user_doc.email:
+        user_doc.flags.skip_email_from_name = True
     doc = frappe.get_doc(
         {
             "doctype": "Drive Settings",
-            "user": user.email,
+            "user": user.name,
         }
     )
     doc.insert(ignore_permissions=True)

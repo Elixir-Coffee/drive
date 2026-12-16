@@ -21,6 +21,9 @@ User) are verified separately via the dev console — see issue PR-Foundry/frame
 import inspect
 import unittest
 
+import frappe
+from frappe.tests import IntegrationTestCase
+
 from drive.utils.users import assign_drive_role_and_create_settings
 
 
@@ -34,3 +37,29 @@ class TestDriveUserHookSignature(unittest.TestCase):
         # The `user` annotation must be a lazy string (PEP 563), not an evaluated name.
         self.assertEqual(sig.parameters["user"].annotation, "User")
         self.assertIn("method", sig.parameters)
+
+
+class TestDriveSettingsLinksByUserName(IntegrationTestCase):
+    """PR-Foundry/framework#449: the hook linked `Drive Settings.user` by email.
+
+    `Drive Settings.user` links to User by NAME. A user whose ID is not their email
+    (frappe's `test_user(generated_id=True)`) failed to insert with LinkValidationError.
+    """
+
+    def test_settings_row_links_to_user_name_when_name_differs_from_email(self):
+        first_name = frappe.generate_hash(length=8)
+        email = f"{first_name}@example.com"
+        name = frappe.generate_hash(length=10)
+        user = frappe.new_doc("User", send_welcome_email=0, email=email, first_name=first_name)
+        user.flags.skip_email_from_name = True
+        try:
+            user.insert(set_name=name)
+            self.assertNotEqual(user.name, user.email)
+
+            self.assertTrue(frappe.db.exists("Drive Settings", {"user": user.name}))
+            self.assertEqual(frappe.db.get_value("User", name, "email"), email)
+            self.assertIn("Drive User", frappe.get_roles(name))
+        finally:
+            frappe.db.delete("Drive Settings", {"user": ["in", [name, email]]})
+            if frappe.db.exists("User", name):
+                frappe.delete_doc("User", name, force=True, ignore_permissions=True)
