@@ -96,18 +96,12 @@ def assign_drive_role_and_create_settings(user: User, method: str) -> None:
     if not frappe.db.exists("Role", role_name):
         frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(ignore_permissions=True)
 
-    user_doc = frappe.get_doc("User", user_name)
-    user_doc.append("roles", {"role": role_name})
-    # User.validate copies the ID into `email` and validates it as an address. That is only
-    # right when the ID is the email; for any other ID it would overwrite the real email.
-    if user_doc.name != user_doc.email:
-        user_doc.flags.skip_email_from_name = True
-    doc = frappe.get_doc(
-        {
-            "doctype": "Drive Settings",
-            "user": user.name,
-        }
-    )
-    doc.insert(ignore_permissions=True)
+    # Give the role without saving the User: a save moves `modified`, so the caller's own
+    # User object (portal sign_up inserts, then add_roles) would raise TimestampMismatchError.
+    # The row is also appended in memory, otherwise the caller's next save would delete it
+    # as a child it does not know about.
+    if not any(r.role == role_name for r in user.get("roles", [])):
+        row = user.append("roles", {"role": role_name})
+        row.db_insert()
 
-    user_doc.save(ignore_permissions=True)
+    frappe.get_doc({"doctype": "Drive Settings", "user": user_name}).insert(ignore_permissions=True)

@@ -63,3 +63,29 @@ class TestDriveSettingsLinksByUserName(IntegrationTestCase):
             frappe.db.delete("Drive Settings", {"user": ["in", [name, email]]})
             if frappe.db.exists("User", name):
                 frappe.delete_doc("User", name, force=True, ignore_permissions=True)
+
+
+class TestDriveHookLeavesCallerUserCurrent(IntegrationTestCase):
+    """PR-Foundry/framework#451: the hook re-saved the User, so the caller's object went
+    stale and portal sign_up (insert, then add_roles) raised TimestampMismatchError."""
+
+    def test_add_roles_after_insert_on_same_object(self):
+        email = f"{frappe.generate_hash(length=8)}@example.test"
+        user = frappe.get_doc(
+            {"doctype": "User", "email": email, "first_name": "Probe", "user_type": "Website User", "send_welcome_email": 0}
+        )
+        try:
+            user.insert(ignore_permissions=True)
+            user.add_roles("Customer")  # raised TimestampMismatchError before the fix
+
+            roles = frappe.get_roles(user.name)
+            self.assertIn("Drive User", roles)
+            self.assertIn("Customer", roles)
+            self.assertEqual(frappe.db.count("Has Role", {"parent": user.name, "role": "Drive User"}), 1)
+            self.assertTrue(frappe.db.exists("Drive Settings", {"user": user.name}))
+        finally:
+            frappe.db.delete("Drive Settings", {"user": email})
+            frappe.db.delete("Has Role", {"parent": email})
+            if frappe.db.exists("User", email):
+                frappe.delete_doc("User", email, force=True, ignore_permissions=True)
+            frappe.db.commit()
