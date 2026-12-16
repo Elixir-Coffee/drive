@@ -1,6 +1,7 @@
 """Regression test for the Drive `User` after_insert hook signature introspection.
 
-`drive/drive/utils/users.py::assign_drive_role_and_create_settings` annotated its
+`drive/drive/utils/users.py::assign_drive_role_and_create_settings` (now split into
+`add_drive_user_role` and `create_drive_settings`, framework#451) annotated its
 `user` parameter as `User` without importing it. Frappe introspects every doc-event
 handler's signature via `inspect.signature()` (`_accepts_method_argument`,
 frappe/model/document.py), so on EVERY `User.insert` the unresolved annotation was
@@ -24,7 +25,7 @@ import unittest
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from drive.utils.users import assign_drive_role_and_create_settings
+from drive.utils.users import add_drive_user_role, create_drive_settings
 
 
 class TestDriveUserHookSignature(unittest.TestCase):
@@ -32,11 +33,12 @@ class TestDriveUserHookSignature(unittest.TestCase):
         # Before the fix this raised `NameError: name 'User' is not defined` — the
         # exact failure Frappe hit in _accepts_method_argument on every User.insert.
         # Letting it raise here IS the pre-fix regression signal.
-        sig = inspect.signature(assign_drive_role_and_create_settings)
+        for handler in (add_drive_user_role, create_drive_settings):
+            sig = inspect.signature(handler)
 
-        # The `user` annotation must be a lazy string (PEP 563), not an evaluated name.
-        self.assertEqual(sig.parameters["user"].annotation, "User")
-        self.assertIn("method", sig.parameters)
+            # The `user` annotation must be a lazy string (PEP 563), not an evaluated name.
+            self.assertEqual(sig.parameters["user"].annotation, "User")
+            self.assertIn("method", sig.parameters)
 
 
 class TestDriveSettingsLinksByUserName(IntegrationTestCase):
@@ -65,27 +67,92 @@ class TestDriveSettingsLinksByUserName(IntegrationTestCase):
                 frappe.delete_doc("User", name, force=True, ignore_permissions=True)
 
 
-class TestDriveHookLeavesCallerUserCurrent(IntegrationTestCase):
-    """PR-Foundry/framework#451: the hook re-saved the User, so the caller's object went
-    stale and portal sign_up (insert, then add_roles) raised TimestampMismatchError."""
+def _delete_probe_user(name: str, email: str) -> None:
+    """Remove a probe User and every row its creation made, including the Contact
+    that User.on_update creates (User.on_trash only unlinks it)."""
+    contacts = set(frappe.get_all("Contact", filters={"user": name}, pluck="name"))
+    contacts.update(frappe.get_all("Contact Email", filters={"email_id": email}, pluck="parent"))
+    frappe.db.delete("Drive Settings", {"user": ["in", [name, email]]})
+    if frappe.db.exists("User", name):
+        frappe.delete_doc("User", name, force=True, ignore_permissions=True)
+    for contact in contacts:
+        if frappe.db.exists("Contact", contact):
+            frappe.delete_doc("Contact", contact, force=True, ignore_permissions=True)
+    frappe.db.delete("Has Role", {"parent": name})
+    frappe.db.commit()
 
-    def test_add_roles_after_insert_on_same_object(self):
-        email = f"{frappe.generate_hash(length=8)}@example.test"
-        user = frappe.get_doc(
-            {"doctype": "User", "email": email, "first_name": "Probe", "user_type": "Website User", "send_welcome_email": 0}
-        )
+
+def _new_probe_user(**fields):
+    email = f"{frappe.generate_hash(length=8)}@example.test"
+    return frappe.get_doc(
+        {
+            "doctype": "User",
+            "email": email,
+            "first_name": "Probe",
+            "user_type": "Website User",
+            "send_welcome_email": 0,
+            **fields,
+        }
+    )
+
+
+class TestDriveHookLeavesCallerUserCurrent(IntegrationTestCase):
+    """PR-Foundry/framework#451: the role is given through the caller's own User, before
+    User.validate, so the caller's object stays current and the role rules apply."""
+
+    def test_add_roles_after_insert_keeps_every_hook_role(self):
+        # Portal sign_up and ERPNext's set_default_role insert a User, then add_roles on the
+        # same object. Upstream re-saved a fresh copy (TimestampMismatchError); a DB-only row
+        # was deleted by that second save as a child the caller did not know about.
+        user = _new_probe_user()
         try:
             user.insert(ignore_permissions=True)
-            user.add_roles("Customer")  # raised TimestampMismatchError before the fix
+            user.add_roles("Customer")
 
             roles = frappe.get_roles(user.name)
             self.assertIn("Drive User", roles)
             self.assertIn("Customer", roles)
+            if "wiki" in frappe.get_installed_apps():
+                self.assertIn("Wiki User", roles)  # another app's hook role survives too
+            self.assertIn("Drive User", {r.role for r in user.roles})
             self.assertEqual(frappe.db.count("Has Role", {"parent": user.name, "role": "Drive User"}), 1)
             self.assertTrue(frappe.db.exists("Drive Settings", {"user": user.name}))
         finally:
-            frappe.db.delete("Drive Settings", {"user": email})
-            frappe.db.delete("Has Role", {"parent": email})
-            if frappe.db.exists("User", email):
-                frappe.delete_doc("User", email, force=True, ignore_permissions=True)
+            _delete_probe_user(user.name, user.email)
+
+    def test_disabled_drive_user_role_is_not_granted(self):
+        # set_value, not Role.save: Role.validate on disable strips the role from every user.
+        frappe.db.set_value("Role", "Drive User", "disabled", 1)
+        user = _new_probe_user()
+        try:
+            user.insert(ignore_permissions=True)
+
+            self.assertNotIn("Drive User", frappe.get_roles(user.name))
+            self.assertFalse(frappe.db.exists("Has Role", {"parent": user.name, "role": "Drive User"}))
+        finally:
+            frappe.db.set_value("Role", "Drive User", "disabled", 0)
+            _delete_probe_user(user.name, user.email)
+
+    def test_role_profile_without_drive_user_is_respected(self):
+        # User.validate (populate_role_profile_roles) keeps only the roles of the user's
+        # role profiles; a hook role must not slip past that.
+        profile = frappe.get_doc(
+            {
+                "doctype": "Role Profile",
+                "role_profile": f"Probe451 {frappe.generate_hash(length=6)}",
+                "roles": [{"role": "Customer"}],
+            }
+        ).insert(ignore_permissions=True)
+        user = _new_probe_user(role_profiles=[{"role_profile": profile.name}])
+        try:
+            user.insert(ignore_permissions=True)
+
+            roles = frappe.get_roles(user.name)
+            self.assertIn("Customer", roles)
+            self.assertNotIn("Drive User", roles)
+            self.assertFalse(frappe.db.exists("Has Role", {"parent": user.name, "role": "Drive User"}))
+            self.assertTrue(frappe.db.exists("Drive Settings", {"user": user.name}))
+        finally:
+            _delete_probe_user(user.name, user.email)
+            frappe.delete_doc("Role Profile", profile.name, force=True, ignore_permissions=True)
             frappe.db.commit()
