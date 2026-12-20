@@ -85,25 +85,33 @@ def get_country_info():
 
 
 
-def assign_drive_role_and_create_settings(user: User, method: str) -> None:
-    """Assign the "Meet User" role to a newly created User."""
-    role_name = "Drive User"
-    user_name = user.name
+def add_drive_user_role(user: User, method: str | None = None) -> None:
+    """Give a new User the "Drive User" role (User `before_insert`).
 
-    if not user_name or user_name in ("Guest", "Administrator"):
+    The role goes onto the caller's own document before User.validate runs, so the
+    role rules apply (remove_disabled_roles, role profiles, user types) and the row is
+    inserted with the User. Upstream saved a fresh copy in `after_insert`, which left
+    the caller's object stale (TimestampMismatchError on insert-then-add_roles); a
+    DB-only row would skip those rules and be deleted by the caller's next save
+    (PR-Foundry/framework#451).
+    """
+    role_name = "Drive User"
+    if (user.name or user.email) in ("Guest", "Administrator"):
         return
 
     if not frappe.db.exists("Role", role_name):
-        frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(ignore_permissions=True)
+        frappe.get_doc({"doctype": "Role", "role_name": role_name, "desk_access": 0}).insert(ignore_permissions=True)
 
-    user_doc = frappe.get_doc("User", user_name)
-    user_doc.append("roles", {"role": role_name})
-    doc = frappe.get_doc(
-        {
-            "doctype": "Drive Settings",
-            "user": user.email,
-        }
-    )
-    doc.insert(ignore_permissions=True)
+    user.append_roles(role_name)
 
-    user_doc.save(ignore_permissions=True)
+
+def create_drive_settings(user: User, method: str | None = None) -> None:
+    """Create the new User's Drive Settings (User `after_insert`).
+
+    Linked by the user's name, not email: `Drive Settings.user` links to User by name
+    (PR-Foundry/framework#449).
+    """
+    if not user.name or user.name in ("Guest", "Administrator"):
+        return
+
+    frappe.get_doc({"doctype": "Drive Settings", "user": user.name}).insert(ignore_permissions=True)
